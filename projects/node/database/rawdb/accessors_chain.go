@@ -2,6 +2,9 @@ package rawdb
 
 import (
 	"bytes"
+	"encoding/binary"
+	"fmt"
+	"sort"
 
 	blockdag "github.com/BlockdagNetworkLabs/bdag/blockdag"
 	"github.com/ethereum/go-ethereum/common"
@@ -9,6 +12,194 @@ import (
 
 	"github.com/BlockdagNetworkLabs/bdag/core/types"
 )
+
+// ReadAdoptionDAGRange returns the hot overrides in a contiguous ID range.
+// An absent entry in this completed scan falls back to the freezer.
+func ReadAdoptionDAGRange(db ethdb.Iteratee, first, end uint64) (map[uint64][]byte, error) {
+	out := make(map[uint64][]byte)
+	it := db.NewIterator(dagBlockPrefix, encodeBlockID(first))
+	defer it.Release()
+	for it.Next() {
+		key := it.Key()
+		if len(key) != len(dagBlockPrefix)+8 {
+			continue
+		}
+		id := binary.BigEndian.Uint64(key[len(dagBlockPrefix):])
+		if id >= end {
+			break
+		}
+		out[id] = bytes.Clone(it.Value())
+	}
+	return out, it.Error()
+}
+
+// ReadRecentAdoptionBodies preloads only the recent unfrozen IDs, in the
+// body table's natural storage order. Missing entries take the point-read path.
+func ReadRecentAdoptionBodies(db ethdb.Iteratee, frozen, tip uint64) (map[common.Hash][]byte, error) {
+	bodies := make(map[common.Hash][]byte)
+	first := frozen
+	if tip >= 128_000 {
+		first = max(first, tip-128_000+1)
+	}
+	if first > tip {
+		return bodies, nil
+	}
+	wanted := make(map[common.Hash]bool)
+	it := db.NewIterator(dagBlockPrefix, encodeBlockID(first))
+	for it.Next() {
+		key := it.Key()
+		if len(key) != len(dagBlockPrefix)+8 {
+			continue
+		}
+		if binary.BigEndian.Uint64(key[len(dagBlockPrefix):]) > tip {
+			break
+		}
+		data := it.Value()
+		if len(data) >= 4+common.HashLength {
+			wanted[common.BytesToHash(data[4:4+common.HashLength])] = true
+		}
+	}
+	err := it.Error()
+	it.Release()
+	if err != nil || len(wanted) == 0 {
+		return bodies, err
+	}
+	remaining := 128 << 20
+	it = db.NewIterator(blockPrefix, nil)
+	defer it.Release()
+	for it.Next() {
+		key := it.Key()
+		if len(key) != len(blockPrefix)+common.HashLength {
+			continue
+		}
+		hash := common.BytesToHash(key[len(blockPrefix):])
+		if !wanted[hash] {
+			continue
+		}
+		value := it.Value()
+		if len(value) > remaining {
+			break
+		}
+		bodies[hash] = bytes.Clone(value)
+		remaining -= len(value)
+		delete(wanted, hash)
+		if len(wanted) == 0 {
+			break
+		}
+	}
+	return bodies, it.Error()
+}
+
+// VerifyAdoptionHeaders checks actual hot-header precedence, then verifies
+// that normal hash-indexed reads for every remaining header resolve to the
+// exact frozen record. The header hash commits to its version and parent root.
+func VerifyAdoptionHeaders(db ethdb.Database, expected map[common.Hash]uint64) error {
+	if len(expected) == 0 {
+		return nil
+	}
+	log.Info("Checking stored headers for Mainnet DAO adoption", "headers", len(expected))
+	it := db.NewIterator(headerPrefix, nil)
+	for it.Next() {
+		key := it.Key()
+		if len(key) != len(headerPrefix)+common.HashLength {
+			continue
+		}
+		hash := common.BytesToHash(key[len(headerPrefix):])
+		if _, needed := expected[hash]; !needed {
+			continue
+		}
+		data := it.Value()
+		if len(data) == 0 {
+			continue
+		}
+		if !adoptionHeaderMatches(data, hash) {
+			it.Release()
+			return fmt.Errorf("invalid consensus header for %s", hash)
+		}
+		delete(expected, hash)
+		if len(expected) == 0 {
+			break
+		}
+	}
+	err := it.Error()
+	it.Release()
+	if err != nil || len(expected) == 0 {
+		return err
+	}
+	frozen, err := db.Ancients()
+	if err != nil {
+		return fmt.Errorf("missing frozen consensus header: %w", err)
+	}
+	type record struct {
+		hash common.Hash
+		id   uint64
+	}
+	records := make([]record, 0, len(expected))
+	for hash, id := range expected {
+		if id >= frozen {
+			return fmt.Errorf("missing consensus header for %s", hash)
+		}
+		records = append(records, record{hash, id})
+	}
+	log.Info("Checking frozen header indices for Mainnet DAO adoption", "headers", len(expected))
+	if err := VerifyAdoptionBlockIDs(db, expected); err != nil {
+		return err
+	}
+	log.Info("Checking frozen headers for Mainnet DAO adoption", "headers", len(records))
+	sort.Slice(records, func(i, j int) bool { return records[i].id < records[j].id })
+	var start uint64
+	var batch [][]byte
+	for _, r := range records {
+		if r.id < start || r.id-start >= uint64(len(batch)) {
+			start = r.id
+			batch, err = db.AncientRange(ChainFreezerHeaderTable, start, min(256, frozen-start), 1<<20)
+			if err != nil || len(batch) == 0 {
+				return fmt.Errorf("missing frozen consensus header %d", r.id)
+			}
+		}
+		if !adoptionHeaderMatches(batch[r.id-start], r.hash) {
+			return fmt.Errorf("invalid frozen consensus header %d (%s)", r.id, r.hash)
+		}
+	}
+	return nil
+}
+
+func adoptionHeaderMatches(data []byte, hash common.Hash) bool {
+	var header types.BlockHeader
+	return header.Deserialize(bytes.NewReader(data)) == nil && header.Pow != nil && header.BlockHash() == hash
+}
+
+// VerifyAdoptionBlockIDs checks that normal hash-keyed header reads will reach
+// the exact frozen records used by the proof. Scanning the index in key order
+// avoids a random HDD seek per archived block. Verified entries are consumed.
+func VerifyAdoptionBlockIDs(db ethdb.Iteratee, expected map[common.Hash]uint64) error {
+	if len(expected) == 0 {
+		return nil
+	}
+	it := db.NewIterator(blockIDPrefix, nil)
+	defer it.Release()
+	for it.Next() {
+		key := it.Key()
+		if len(key) != len(blockIDPrefix)+common.HashLength {
+			continue
+		}
+		hash := common.BytesToHash(key[len(blockIDPrefix):])
+		if id, wanted := expected[hash]; wanted {
+			value := it.Value()
+			if len(value) != 8 || binary.BigEndian.Uint64(value) != id {
+				return fmt.Errorf("incorrect native block index for archived header %s", hash)
+			}
+			delete(expected, hash)
+			if len(expected) == 0 {
+				return nil
+			}
+		}
+	}
+	if err := it.Error(); err != nil {
+		return err
+	}
+	return fmt.Errorf("%d archived headers are missing their native block index", len(expected))
+}
 
 func ReadBodyRaw(db ethdb.Reader, hash *common.Hash) []byte {
 	var data []byte

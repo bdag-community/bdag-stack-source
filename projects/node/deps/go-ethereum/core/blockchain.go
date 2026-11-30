@@ -305,12 +305,22 @@ func NewBlockChain(db ethdb.Database, cacheConfig *CacheConfig, genesis *Genesis
 		head := rawdb.ReadHeadHeader(db)
 		if old != nil && old.BdagMainnetDAO == nil && chainConfig != nil && chainConfig.BdagMainnetDAO != nil &&
 			chainConfig.BdagMainnetDAO.Validate(chainConfig.ChainID) == nil && head != nil && head.Number != nil && head.Number.IsUint64() &&
-			proof.NativeLayer < chainConfig.BdagMainnetDAO.SignalStartLayer+99999+chainConfig.BdagMainnetDAO.ActivationDelayLayers &&
 			proof.EVMHash != (common.Hash{}) && proof.EVMHash == head.Hash() && proof.EVMHash == rawdb.ReadHeadBlockHash(db) &&
 			proof.EVMNumber == head.Number.Uint64() && proof.EVMRoot == head.Root {
 			candidate := *old
 			candidate.BdagMainnetDAO = chainConfig.BdagMainnetDAO
 			if candidate.CheckCompatible(chainConfig, head.Number.Uint64(), head.Time) == nil {
+				g := chainConfig.BdagMainnetDAO
+				if proof.late(g) {
+					if proof.VerifyNoLockIn == nil {
+						triedb.Close()
+						return nil, fmt.Errorf("late Mainnet DAO adoption requires native history proof; automatic rewind is disabled")
+					}
+					if err := proof.VerifyNoLockIn(g); err != nil {
+						triedb.Close()
+						return nil, fmt.Errorf("cannot adopt Mainnet DAO on existing history; automatic rewind is disabled: %w", err)
+					}
+				}
 				rawdb.WriteChainConfig(db, genesisHash, chainConfig)
 				genesisErr = nil
 				log.Info("Adopted Mainnet DAO profile on verified pre-activation paired history", "nativeLayer", proof.NativeLayer, "evmNumber", proof.EVMNumber)
@@ -326,6 +336,7 @@ func NewBlockChain(db ethdb.Database, cacheConfig *CacheConfig, genesis *Genesis
 		return nil, fmt.Errorf("Mainnet DAO manifest conflicts with existing history; preserve paired databases and use qualified recovery; automatic rewind is disabled: %w", compat)
 	}
 	if _, ok := genesisErr.(*params.ConfigCompatError); genesisErr != nil && !ok {
+		triedb.Close()
 		return nil, genesisErr
 	}
 	log.Info("")

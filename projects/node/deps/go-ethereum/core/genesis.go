@@ -241,6 +241,46 @@ type MainnetDAOAdoptionProof struct {
 	EVMHash     common.Hash
 	EVMRoot     common.Hash
 	EVMNumber   uint64
+	// VerifyNoLockIn is supplied by the native integration and runs only on first late adoption.
+	VerifyNoLockIn func(*params.BDAGMainnetDAOConfig) error `json:"-" toml:"-"`
+}
+
+func (p *MainnetDAOAdoptionProof) late(g *params.BDAGMainnetDAOConfig) bool {
+	return p != nil && g != nil && p.NativeLayer >= g.SignalStartLayer+99999+g.ActivationDelayLayers
+}
+
+// Standalone geth repairs missing genesis data, rewinds unavailable head state
+// and truncates excess ancients. A one-sided repair would break the native pair.
+// Check these startup conditions before genesis setup can persist any change.
+func (p *MainnetDAOAdoptionProof) checkPairedEVM(db ethdb.Database, trieDB *triedb.Database, genesisHash common.Hash, stored *params.ChainConfig) error {
+	if stored == nil {
+		return errors.New("missing stored EVM genesis or chain config")
+	}
+	genesis := rawdb.ReadBlock(db, genesisHash, 0)
+	if genesis == nil || genesis.Hash() != genesisHash || (genesis.Root() != types.EmptyRootHash && !trieDB.Initialized(genesis.Root())) {
+		return errors.New("incomplete stored EVM genesis")
+	}
+	head := rawdb.ReadHeadBlock(db)
+	if head == nil || head.Hash() != p.EVMHash || rawdb.ReadHeadHeaderHash(db) != p.EVMHash || rawdb.ReadHeadBlockHash(db) != p.EVMHash ||
+		head.NumberU64() != p.EVMNumber || head.Root() != p.EVMRoot || rawdb.ReadCanonicalHash(db, p.EVMNumber) != p.EVMHash {
+		return errors.New("incomplete or mismatched canonical EVM head")
+	}
+	if head.Root() != (common.Hash{}) && head.Root() != types.EmptyRootHash {
+		if _, err := state.NewDatabase(trieDB, nil).OpenTrie(head.Root()); err != nil {
+			return fmt.Errorf("missing EVM head state: %w", err)
+		}
+	}
+	if frozen, err := db.Ancients(); err == nil && frozen > 0 {
+		if p.EVMNumber < frozen-1 {
+			return errors.New("EVM full head precedes frozen history")
+		}
+		// loadLastState uses the full head if the snap pointer has no block.
+		snap := rawdb.ReadHeadFastBlockHash(db)
+		if number := rawdb.ReadHeaderNumber(db, snap); number != nil && *number < frozen-1 && rawdb.ReadBlock(db, snap, *number) != nil {
+			return errors.New("EVM snap head precedes frozen history")
+		}
+	}
+	return nil
 }
 
 type ChainOverrides struct {
@@ -282,6 +322,12 @@ func SetupGenesisBlockWithOverride(db ethdb.Database, triedb *triedb.Database, g
 	}
 	// Just commit the new block if there is no stored genesis block.
 	stored := rawdb.ReadCanonicalHash(db, 0)
+	storedcfg := rawdb.ReadChainConfig(db, stored)
+	if overrides != nil && genesis != nil && overrides.MainnetDAOAdoptionProof.late(genesis.Config.BdagMainnetDAO) && (storedcfg == nil || storedcfg.BdagMainnetDAO == nil) {
+		if err := overrides.MainnetDAOAdoptionProof.checkPairedEVM(db, triedb, stored, storedcfg); err != nil {
+			return genesis.Config, stored, fmt.Errorf("cannot adopt Mainnet DAO on existing history; automatic rewind is disabled: %w", err)
+		}
+	}
 	if (stored == common.Hash{}) {
 		if genesis == nil {
 			log.Info("Writing default main-net genesis block")
@@ -332,7 +378,6 @@ func SetupGenesisBlockWithOverride(db ethdb.Database, triedb *triedb.Database, g
 	if err := newcfg.CheckConfigForkOrder(); err != nil {
 		return newcfg, common.Hash{}, err
 	}
-	storedcfg := rawdb.ReadChainConfig(db, stored)
 	if storedcfg == nil {
 		log.Warn("Found genesis block without chain config")
 		rawdb.WriteChainConfig(db, stored, newcfg)
